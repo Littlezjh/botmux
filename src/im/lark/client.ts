@@ -10,6 +10,8 @@ import { listObservedBots } from '../../services/observed-bots-store.js';
 
 // Cached lightweight Lark clients for all configured bots (for isInChat checks)
 let allBotClients: Array<{ appId: string; cliId: string; client: InstanceType<typeof Client> }> | null = null;
+const tenantTokenCache = new Map<string, { token: string; expiresAt: number }>();
+
 function getAllBotClients() {
   if (!allBotClients) {
     allBotClients = loadBotConfigs().map((cfg) => ({
@@ -19,6 +21,64 @@ function getAllBotClients() {
     }));
   }
   return allBotClients;
+}
+
+async function getTenantAccessToken(larkAppId: string): Promise<string> {
+  const cached = tenantTokenCache.get(larkAppId);
+  if (cached && cached.expiresAt > Date.now() + 60_000) return cached.token;
+
+  const bot = getBot(larkAppId);
+  const res = await fetch('https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      app_id: bot.config.larkAppId,
+      app_secret: bot.config.larkAppSecret,
+    }),
+  });
+  const data: any = await res.json().catch(() => ({}));
+  if (!res.ok || data.code !== 0 || typeof data.tenant_access_token !== 'string') {
+    throw new Error(`Failed to get tenant_access_token: ${data.msg ?? res.statusText}`);
+  }
+
+  const expiresIn = Number(data.expire ?? 7200);
+  tenantTokenCache.set(larkAppId, {
+    token: data.tenant_access_token,
+    expiresAt: Date.now() + Math.max(expiresIn - 120, 60) * 1000,
+  });
+  return data.tenant_access_token;
+}
+
+async function larkGet(larkAppId: string, path: string, params: Record<string, unknown> = {}): Promise<any> {
+  const token = await getTenantAccessToken(larkAppId);
+  const url = new URL(`https://open.feishu.cn${path}`);
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== '') {
+      url.searchParams.set(key, String(value));
+    }
+  }
+
+  // Avoid @larksuiteoapi/node-sdk for these GET requests. In some proxy
+  // environments the SDK sends an empty JSON body (`Content-Length: 2`) with
+  // GET, which Squid rejects as HTTP 411 before the request reaches Lark.
+  const res = await fetch(url, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/json',
+    },
+  });
+  const text = await res.text();
+  let data: any;
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { code: res.status, msg: text || res.statusText };
+  }
+  if (!res.ok) {
+    throw new Error(`Lark GET ${path} failed: HTTP ${res.status} ${data.msg ?? ''}`);
+  }
+  return data;
 }
 
 // ─── Error types ──────────────────────────────────────────────────────────────
@@ -305,7 +365,6 @@ export async function getMessageDetail(
   messageId: string,
   options: { userCardContent?: boolean } = {},
 ): Promise<any> {
-  const c = getBotClient(larkAppId);
   // card_msg_content_type=user_card_content returns the original card JSON
   // (including v2 schema/body/elements) instead of Lark's simplified fallback
   // ("请升级至最新版本客户端，以查看内容"). We default to true for single-message
@@ -314,10 +373,11 @@ export async function getMessageDetail(
   // Without the param, sub-messages still come back in the "Format A"
   // simplified card shape which extractCardContent handles.
   const userCardContent = options.userCardContent ?? true;
-  const res = await c.im.v1.message.get({
-    path: { message_id: messageId },
-    ...(userCardContent ? { params: { card_msg_content_type: 'user_card_content' } } : {}),
-  } as any);
+  const res = await larkGet(
+    larkAppId,
+    `/open-apis/im/v1/messages/${messageId}`,
+    userCardContent ? { card_msg_content_type: 'user_card_content' } : {},
+  );
   if (res.code !== 0) {
     throw new Error(`Failed to get message: ${res.msg} (code: ${res.code})`);
   }
@@ -497,23 +557,21 @@ export async function resolveAllowedUsers(larkAppId: string, raw: string[]): Pro
 }
 
 export async function listThreadMessages(larkAppId: string, chatId: string, rootMessageId: string, pageSize: number = 50): Promise<any[]> {
-  const c = getBotClient(larkAppId);
-
   // Resolve the thread_id (omt_xxx) from a known thread reply.
   // container_id_type="thread" is faster and more reliable than scanning the whole chat.
-  const threadId = await resolveThreadId(c, rootMessageId);
+  const threadId = await resolveThreadId(larkAppId, rootMessageId);
 
   if (threadId) {
-    return listByThread(c, threadId, pageSize);
+    return listByThread(larkAppId, threadId, pageSize);
   }
   // Fallback: scan chat messages and filter by root_id
-  return listByChatFilter(c, chatId, rootMessageId, pageSize);
+  return listByChatFilter(larkAppId, chatId, rootMessageId, pageSize);
 }
 
 /** Get the thread_id (omt_xxx) from the root message via message.get. */
-async function resolveThreadId(c: any, rootMessageId: string): Promise<string | undefined> {
+async function resolveThreadId(larkAppId: string, rootMessageId: string): Promise<string | undefined> {
   try {
-    const res = await c.im.v1.message.get({ path: { message_id: rootMessageId } });
+    const res = await larkGet(larkAppId, `/open-apis/im/v1/messages/${rootMessageId}`);
     if (res.code === 0) {
       return res.data?.items?.[0]?.thread_id;
     }
@@ -528,19 +586,17 @@ async function resolveThreadId(c: any, rootMessageId: string): Promise<string | 
 const LARK_MESSAGE_LIST_MAX_PAGE = 50;
 
 /** List thread messages using container_id_type="thread" (fast path). */
-async function listByThread(c: any, threadId: string, pageSize: number): Promise<any[]> {
+async function listByThread(larkAppId: string, threadId: string, pageSize: number): Promise<any[]> {
   const allMessages: any[] = [];
   let pageToken: string | undefined;
 
   do {
-    const res = await c.im.v1.message.list({
-      params: {
-        container_id_type: 'thread' as any,
-        container_id: threadId,
-        page_size: Math.min(pageSize, LARK_MESSAGE_LIST_MAX_PAGE),
-        sort_type: 'ByCreateTimeAsc' as any,
-        ...(pageToken ? { page_token: pageToken } : {}),
-      },
+    const res = await larkGet(larkAppId, '/open-apis/im/v1/messages', {
+      container_id_type: 'thread',
+      container_id: threadId,
+      page_size: Math.min(pageSize, LARK_MESSAGE_LIST_MAX_PAGE),
+      sort_type: 'ByCreateTimeAsc',
+      ...(pageToken ? { page_token: pageToken } : {}),
     });
 
     if (res.code !== 0) {
@@ -567,19 +623,16 @@ async function listByThread(c: any, threadId: string, pageSize: number): Promise
 export async function listChatMessages(
   larkAppId: string, chatId: string, pageSize: number = 50,
 ): Promise<any[]> {
-  const c = getBotClient(larkAppId);
   const allMessages: any[] = [];
   let pageToken: string | undefined;
 
   do {
-    const res = await c.im.v1.message.list({
-      params: {
-        container_id_type: 'chat' as any,
-        container_id: chatId,
-        page_size: Math.min(pageSize, LARK_MESSAGE_LIST_MAX_PAGE),
-        sort_type: 'ByCreateTimeDesc' as any,
-        ...(pageToken ? { page_token: pageToken } : {}),
-      },
+    const res = await larkGet(larkAppId, '/open-apis/im/v1/messages', {
+      container_id_type: 'chat',
+      container_id: chatId,
+      page_size: Math.min(pageSize, LARK_MESSAGE_LIST_MAX_PAGE),
+      sort_type: 'ByCreateTimeDesc',
+      ...(pageToken ? { page_token: pageToken } : {}),
     });
 
     if (res.code !== 0) {
@@ -654,19 +707,17 @@ export async function listAmbientChatMessages(
 }
 
 /** Fallback: scan chat messages and filter by root_id. */
-async function listByChatFilter(c: any, chatId: string, rootMessageId: string, pageSize: number): Promise<any[]> {
+async function listByChatFilter(larkAppId: string, chatId: string, rootMessageId: string, pageSize: number): Promise<any[]> {
   const allMessages: any[] = [];
   let pageToken: string | undefined;
 
   do {
-    const res = await c.im.v1.message.list({
-      params: {
-        container_id_type: 'chat' as any,
-        container_id: chatId,
-        page_size: Math.min(pageSize, LARK_MESSAGE_LIST_MAX_PAGE),
-        sort_type: 'ByCreateTimeDesc' as any,
-        ...(pageToken ? { page_token: pageToken } : {}),
-      },
+    const res = await larkGet(larkAppId, '/open-apis/im/v1/messages', {
+      container_id_type: 'chat',
+      container_id: chatId,
+      page_size: Math.min(pageSize, LARK_MESSAGE_LIST_MAX_PAGE),
+      sort_type: 'ByCreateTimeDesc',
+      ...(pageToken ? { page_token: pageToken } : {}),
     });
 
     if (res.code !== 0) {
