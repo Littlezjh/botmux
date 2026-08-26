@@ -134,6 +134,7 @@ import {
   sessionSupportsWebTerminal,
   readableTerminalUrlFor,
   findActiveBySessionId,
+  destroyUnregisteredPersistentBacking,
   getDaemonBootId,
   getDaemonStreamingCardUsageSnapshot,
   isSessionTransferring,
@@ -191,6 +192,10 @@ import {
 } from './core/session-title.js';
 import { settleDeferredScheduleRun } from './core/deferred-schedule-settlement.js';
 import { renderMessageListenerPrompt } from './services/message-listener.js';
+import {
+  MESSAGE_LISTENER_CLEANUP_INTERVAL_MS,
+  selectExpiredMessageListenerSessions,
+} from './services/message-listener-session-cleanup.js';
 import { sweepOrphanSandboxes } from './adapters/backend/sandbox.js';
 import { TmuxBackend } from './adapters/backend/tmux-backend.js';
 import { HerdrBackend } from './adapters/backend/herdr-backend.js';
@@ -2763,6 +2768,74 @@ function startMemoryDiagnostics(): ReturnType<typeof setInterval> | undefined {
   const timer = setInterval(() => logMemoryDiagnostics('interval'), intervalMs);
   if (typeof timer.unref === 'function') timer.unref();
   return timer;
+}
+
+function createMessageListenerSessionCleanupRunner(larkAppId: string): {
+  run(reason: 'startup' | 'interval'): Promise<void>;
+  start(): ReturnType<typeof setInterval>;
+} {
+  let running = false;
+  const run = async (reason: 'startup' | 'interval'): Promise<void> => {
+    if (running) return;
+    running = true;
+    try {
+      const bot = getBot(larkAppId);
+      const expired = selectExpiredMessageListenerSessions({
+        sessions: sessionStore.listSessions(),
+        listeners: bot.config.messageListeners,
+      });
+      if (expired.length === 0) return;
+      let closed = 0;
+      let failed = 0;
+      const inactive: string[] = [];
+      logger.info(`[message-listener-cleanup] ${reason}: closing ${expired.length} expired listener session(s) for ${larkAppId}`);
+      for (const session of expired) {
+        if (!findActiveBySessionId(session.sessionId)) {
+          try {
+            destroyUnregisteredPersistentBacking(session);
+            inactive.push(session.sessionId);
+          } catch (err) {
+            failed += 1;
+            logger.warn(
+              `[message-listener-cleanup] backing cleanup failed session=${session.sessionId}: `
+              + `${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+          continue;
+        }
+        try {
+          const result = await closeSessionHelper(session.sessionId);
+          if (result.known) closed += 1;
+          else failed += 1;
+        } catch (err) {
+          failed += 1;
+          logger.warn(
+            `[message-listener-cleanup] close failed session=${session.sessionId}: `
+            + `${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+      if (inactive.length > 0) {
+        const inactiveIds = new Set(inactive);
+        closed += sessionStore.closeSessionsMatching(session => inactiveIds.has(session.sessionId));
+      }
+      logger.info(`[message-listener-cleanup] ${reason}: closed=${closed} failed=${failed} bot=${larkAppId}`);
+    } catch (err) {
+      logger.warn(`[message-listener-cleanup] ${reason} failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      running = false;
+    }
+  };
+  return {
+    run,
+    start() {
+      const timer = setInterval(() => {
+        void run('interval');
+      }, MESSAGE_LISTENER_CLEANUP_INTERVAL_MS);
+      timer.unref?.();
+      return timer;
+    },
+  };
 }
 
 /**
@@ -15854,6 +15927,7 @@ async function handleNewTopic(data: any, ctx: RoutingContext): Promise<void> {
   session.ownerOpenId = senderOpenId;
   session.ownerUnionId = senderUnionId;
   session.lastCallerOpenId = senderOpenId;
+  if (messageListener) session.messageListener = { chatId };
   // First turn of a brand-new topic: seed quoteTarget* so the very first
   // `botmux send` can --mention-back / 引用 the triggering message (chat scope).
   // Without this the first reply hits hasQuoteTargetSender=false (exit 2) and
@@ -18299,6 +18373,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   catch (err) { logger.warn(`[hook] startup ensureCliEnv failed for ${cfg.cliId}: ${err instanceof Error ? err.message : String(err)}`); }
   sessionStore.init(cfg.larkAppId);
   chatFirstSeenStore.init(cfg.larkAppId);
+  const messageListenerCleanup = createMessageListenerSessionCleanupRunner(cfg.larkAppId);
   const ambiguousOnBoot = reconcileVcMeetingDeliveriesOnBoot(
     config.session.dataDir,
     { receiverBootId: getDaemonBootId(), agentAppId: cfg.larkAppId },
@@ -18892,6 +18967,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   reapOrphanWorkers();
 
   // Restore active sessions from previous run
+  await messageListenerCleanup.run('startup');
   await restoreActiveSessions(activeSessions);
 
   // Now that activeSessions is populated, release the forward-followup flush
@@ -19017,6 +19093,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     enforceLiveSessionCap('periodic');
   }, 60_000);
   idleWorkerSweepTimer.unref?.();
+  const messageListenerCleanupTimer = messageListenerCleanup.start();
 
   // Periodic sandbox reconciler: the daemon's SIGKILL straggler-reaper (and any
   // worker SIGKILL) bypasses worker-side killCli(), so the pre-created deny-mask
@@ -19216,6 +19293,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     for (const key of [...vcMeetingPendingInvites.keys()]) deleteVcMeetingPendingInvite(key);
     clearInterval(descriptorHeartbeat);
     clearInterval(idleWorkerSweepTimer);
+    clearInterval(messageListenerCleanupTimer);
     if (memoryDiagnostics) clearInterval(memoryDiagnostics);
     removeDaemonDescriptor(cfg.larkAppId);
     ipcHandle.close().catch(() => { /* swallow */ });
@@ -19290,6 +19368,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   process.on('exit', () => {
     clearInterval(descriptorHeartbeat);
     clearInterval(idleWorkerSweepTimer);
+    clearInterval(messageListenerCleanupTimer);
     clearInterval(docCommentPollTimer);
     if (memoryDiagnostics) clearInterval(memoryDiagnostics);
     removeDaemonDescriptor(cfg.larkAppId);

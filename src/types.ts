@@ -241,6 +241,10 @@ export interface Session {
    *  绝不扫描子目录乱带仓库。任何其它选仓路径都会清除本 stamp。 */
   riffRepoDirs?: string[];
   larkAppId?: string;
+  /** Created by a configured message listener; used by retention cleanup. */
+  messageListener?: {
+    chatId: string;
+  };
   ownerOpenId?: string;       // topic creator's open_id — for @mention in replies
   /** Best-effort human-readable chat name. Group sessions use the Lark group
    *  name when available; p2p sessions fall back to the initiating user name. */
